@@ -8,6 +8,12 @@ struct EpdPins { int8_t sclk, mosi, cs, dc, rst, busy, powerEnable=-1; };
 class EpdBus {
  public:
   struct Write { uint8_t command; std::vector<uint8_t> bytes; unsigned transactions=0; };
+
+  // CROSSBOY item 6: turbo changes the SPI clock for the duration of a game.
+  // Recorded rather than ignored, so a test can assert that leaving a game
+  // restores the driver's own clock.
+  void setSpiHz(uint32_t hz) { spiHz = hz; }
+  uint32_t spiHz = 0;
   class Transaction {
    public:
     explicit Transaction(EpdBus& bus) : _bus(&bus) {

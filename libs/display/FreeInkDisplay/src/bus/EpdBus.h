@@ -142,6 +142,15 @@ class EpdBus {
   ~EpdBus();
   void begin(const EpdPins& pins, uint32_t spiHz, BusyPolarity busy, int8_t spiMiso = -1, int8_t coCs = -1);
 
+  // CROSSBOY (item 6, from Ink-boy): change the SPI clock after begin(). No
+  // transfer may be running when this is called. Turbo raises it to the
+  // controller's rating for the duration of a game; FreeInkDisplay passes the
+  // driver's own default back to restore it.
+  void setSpiHz(uint32_t spiHz) {
+    _spiHz = spiHz;
+    _spi = SPISettings(spiHz, MSBFIRST, SPI_MODE0);
+  }
+
   // Hardware reset pulse; extraSettleMs adds a post-reset settle (X3 needs 50 ms).
   void reset(uint16_t extraSettleMs = 0);
 

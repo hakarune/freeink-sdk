@@ -294,6 +294,49 @@ class PanelDriver {
   // Interrupted-refresh cutoff tuning (ED2208: where the gate scan freezes).
   virtual void setFastRefreshCutoffMs(uint16_t ms) { (void)ms; }
   virtual uint16_t fastRefreshCutoffMs() const { return 0; }
+
+  // --- CROSSBOY item 6: turbo mode -----------------------------------------
+  //
+  // Ported from Ink-boy. EVERY ONE IS A NO-OP BY DEFAULT, and that is the
+  // guarantee PLAN.md asks for: with tuning at (0, 0), DU scale 0 and the diff
+  // window off, a driver that does not override these behaves exactly as it did
+  // before the API existed. A driver without the registers simply never
+  // implements them.
+  //
+  // Game-mode tuning of Fast refreshes: the forced temperature (TSSET) and
+  // frame rate (PLL) to use instead of the driver's own (0 = the driver's own).
+  virtual void setFastRefreshTuning(uint8_t tsset, uint8_t pll) {
+    (void)tsset;
+    (void)pll;
+  }
+  // Fast refreshes with a host-loaded DU waveform whose frame counts are scaled
+  // to `percent` (0 = the panel's built-in waveform).
+  virtual void setFastRefreshDuScale(uint8_t percent) { (void)percent; }
+  // Fast refreshes send and drive only the rectangle that changed since the last
+  // refresh, and skip a frame that did not change at all.
+  virtual void setFastRefreshDiffWindow(bool on) { (void)on; }
+
+  // Where the last completed refresh spent its time, in microseconds, with
+  // running counts of completed and skipped refreshes. False where the driver
+  // does not measure it, which is every driver until one implements it.
+  struct RefreshTimings {
+    uint32_t copyUs = 0;      // snapshot of the frame for a later grayscale pass
+    uint32_t newPlaneUs = 0;  // streaming the new frame
+    uint32_t setupUs = 0;     // LUT load, registers, power on, until the waveform starts
+    uint32_t waveformUs = 0;  // the waveform itself
+    uint32_t oldPlaneUs = 0;  // streaming the frame back as the next diff's OLD plane
+    uint32_t planeBytes = 0;  // bytes sent per plane
+    uint32_t refreshes = 0;   // refreshes completed so far
+    uint32_t skipped = 0;     // frames skipped so far because nothing had changed
+  };
+  virtual bool lastRefreshTimings(RefreshTimings& out) const {
+    (void)out;
+    return false;
+  }
+
+  // NOT ported: pulseScan / pulseFinish / endPulseDrive. PLAN.md says to take
+  // them "only if the emulator actually uses them", and Ink-boy's Game Boy
+  // sources reference none of the three.
   // Hold the periodic anti-ghost full refresh through a continuous interaction
   // (e.g. a live slider drag): while set, fast refreshes are never promoted to a
   // full, so the drag stays flash-free. Clear it and force one full afterward to

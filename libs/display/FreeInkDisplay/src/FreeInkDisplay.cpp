@@ -1232,6 +1232,42 @@ void FreeInkDisplay::setAccentPlaneSlot(uint8_t slot, const uint8_t* plane, uint
   if (_driver) _driver->setAccentPlaneSlot(slot, plane, colorCode);
 }
 
+// --- CROSSBOY item 6: turbo mode --------------------------------------------
+// Forwarders. The driver's base implementations are no-ops, so a panel that has
+// not implemented turbo is unaffected by any of this.
+
+void FreeInkDisplay::setFastRefreshTuning(const uint8_t tsset, const uint8_t pll) {
+  if (_driver) _driver->setFastRefreshTuning(tsset, pll);
+}
+
+void FreeInkDisplay::setFastRefreshDuScale(const uint8_t percent) {
+  if (_driver) _driver->setFastRefreshDuScale(percent);
+}
+
+void FreeInkDisplay::setFastRefreshDiffWindow(const bool on) {
+  if (_driver) _driver->setFastRefreshDiffWindow(on);
+}
+
+void FreeInkDisplay::setDisplaySpiHz(const uint32_t hz) {
+  if (!_driver) return;
+  // 0 means "the driver's own", which is what restores stock on the way out.
+  _bus.setSpiHz(hz ? hz : _driver->spiHz());
+}
+
+bool FreeInkDisplay::lastRefreshTimings(uint32_t out[8]) const {
+  PanelDriver::RefreshTimings t{};
+  if (!_driver || !_driver->lastRefreshTimings(t)) return false;
+  out[0] = t.copyUs;
+  out[1] = t.newPlaneUs;
+  out[2] = t.setupUs;
+  out[3] = t.waveformUs;
+  out[4] = t.oldPlaneUs;
+  out[5] = t.planeBytes;
+  out[6] = t.refreshes;
+  out[7] = t.skipped;
+  return true;
+}
+
 void FreeInkDisplay::setFastRefreshCutoffMs(uint16_t ms) {
   if (_driver) _driver->setFastRefreshCutoffMs(ms);
 }

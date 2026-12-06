@@ -65,6 +65,29 @@ class FreeInkDisplay {
 
   // M5 PaperColor: interrupted-refresh cutoff (ms). The cut freezes the gate
   void setFastRefreshCutoffMs(uint16_t ms);
+
+  // --- CROSSBOY item 6: turbo mode -----------------------------------------
+  //
+  // Thin forwarders to the panel driver, whose base implementations are
+  // no-ops: with tuning at (0, 0), DU scale 0, the diff window off and the SPI
+  // clock at 0, every refresh behaves exactly as it did before this API
+  // existed. That is what makes turbo scoped to one app rather than a mode the
+  // reader can be left in.
+  //
+  // (0, 0) = the driver's own temperature and frame rate.
+  void setFastRefreshTuning(uint8_t tsset, uint8_t pll);
+  // 0 = the panel's built-in DU waveform.
+  void setFastRefreshDuScale(uint8_t percent);
+  // Send and drive only the rectangle that changed since the last refresh.
+  void setFastRefreshDiffWindow(bool on);
+  // The display SPI clock. 0 restores the driver's own default. Call with no
+  // refresh running.
+  void setDisplaySpiHz(uint32_t hz);
+  // The last completed refresh's phases in microseconds: copy, new plane,
+  // setup, waveform, old plane; then the bytes per plane and the running counts
+  // of completed and skipped refreshes. False where the driver does not measure
+  // them, which is every driver until one implements it.
+  bool lastRefreshTimings(uint32_t out[8]) const;
   uint16_t fastRefreshCutoffMs() const;
 
   // Hold the periodic anti-ghost full refresh through a live interaction (slider
