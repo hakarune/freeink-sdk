@@ -1429,6 +1429,32 @@ void BleKeyboardHost::sortDevicesByRssi() {
   portEXIT_CRITICAL(&g_mux);
 }
 
+// The report map as pasteable C, for CHECKPOINT 3a.
+//
+// PLAN.md's capture step asks for "the log, including the report map dump", and
+// what that dump is FOR is becoming a file in host-tests/gameboy/descriptors/.
+// So it is printed as a C array rather than as loose hex: the capture can be
+// pasted straight into a descriptor header with no retyping, which is the
+// difference between a capture somebody does and one they mean to get round to.
+//
+// Chunked at twelve bytes a line because a serial monitor wrapping a 400-byte
+// line is a capture nobody can use.
+void dumpReportMapAsC(const uint8_t* map, const size_t len) {
+  if (map == nullptr || len == 0) {
+    Serial.println("[BleHid] report map: EMPTY (the device served none)");
+    return;
+  }
+  Serial.printf("[BleHid] --- report map, %u bytes, paste into descriptors/ ---\n", static_cast<unsigned>(len));
+  Serial.printf("static const uint8_t kCapturedDescriptor[] = {\n");
+  for (size_t i = 0; i < len; i += 12) {
+    Serial.printf("   ");
+    for (size_t j = i; j < i + 12 && j < len; ++j) Serial.printf(" 0x%02X,", map[j]);
+    Serial.println();
+  }
+  Serial.println("};");
+  Serial.println("[BleHid] --- end report map ---");
+}
+
 void BleKeyboardHost::onReportMapIngest(const uint8_t* map, const size_t len) {
   // A descriptor with no gamepad leaves the layout invalid, and then every
   // gamepad path is inert: a keyboard or a page turner is unaffected.
@@ -1440,6 +1466,10 @@ void BleKeyboardHost::onReportMapIngest(const uint8_t* map, const size_t len) {
     Serial.printf("[BleHid] gamepad: reportId=%u buttons=%u hat=%d bits=%u\n", gamepadLayout_.reportId,
                   gamepadLayout_.buttonCount, gamepadLayout_.hat.present() ? 1 : 0, gamepadLayout_.reportBits);
   }
+  // Dumped for EVERY device, gamepad or not: a pad this parser does not
+  // recognise is exactly the one whose descriptor needs capturing, so gating
+  // the dump on a successful parse would withhold it precisely when it matters.
+  dumpReportMapAsC(map, len);
 #endif
 }
 
