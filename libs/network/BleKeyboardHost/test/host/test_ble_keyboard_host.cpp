@@ -1305,7 +1305,160 @@ void testTheListHoldsThirtyTwoAndKeepsTheStrongest() {
   host().end();
 }
 
+
+// --- the gamepad path, end to end through the host ------------------------
+//
+// The parser and the decoder have their own 309 checks in CrossBoy's
+// host-tests/gameboy. What THESE pin is the wiring: that the report map read at
+// connect reaches the parser, that notified reports reach the decoder, that a
+// keyboard is unaffected, and that a dropped link takes its layout with it.
+
+// A gamepad: report ID 1, four 8-bit axes, a 4-bit hat with 4 bits of padding,
+// then 8 buttons. Payload is 6 bytes after the id.
+constexpr uint8_t kGamepadMap[] = {
+    0x05, 0x01, 0x09, 0x05, 0xA1, 0x01,              // Generic Desktop, Gamepad, Collection
+    0x85, 0x01,                                      //   Report ID 1
+    0x09, 0x30, 0x09, 0x31, 0x09, 0x32, 0x09, 0x35,  //   X, Y, Z, Rz
+    0x15, 0x00, 0x26, 0xFF, 0x00,                    //   logical 0..255
+    0x75, 0x08, 0x95, 0x04, 0x81, 0x02,              //   Input: four 8-bit axes
+    0x09, 0x39, 0x15, 0x00, 0x25, 0x07,              //   Hat switch, 0..7
+    0x75, 0x04, 0x95, 0x01, 0x81, 0x42,              //   Input: 4-bit hat
+    0x75, 0x04, 0x95, 0x01, 0x81, 0x03,              //   Input: 4 bits padding
+    0x05, 0x09, 0x19, 0x01, 0x29, 0x08,              //   Button page, buttons 1..8
+    0x15, 0x00, 0x25, 0x01,                          //   logical 0..1
+    0x75, 0x01, 0x95, 0x08, 0x81, 0x02,              //   Input: 8 buttons
+    0xC0,                                            // End Collection
+};
+
+// id, X, Y, Z, Rz, hat|padding, buttons
+void sendPad(uint8_t hat, uint8_t buttons, uint8_t x = 0x80, uint8_t y = 0x80) {
+  const uint8_t report[7] = {0x01, x, y, 0x80, 0x80, hat, buttons};
+  fakeble::notify(g_inputReport, report, sizeof report);
+}
+
+void testAGamepadsReportMapReachesTheParser() {
+  fakeble::resetWorld();
+  serveRemote(kGamepadMap, sizeof kGamepadMap);
+  CHECK(fakeble::beginHost());
+  CHECK(fakeble::connectTo(kRemote));
+
+  CHECK(host().hasGamepad());
+  const freeink::GamepadLayout& layout = host().gamepadLayout();
+  CHECK(layout.valid);
+  CHECK(layout.reportId == 1);
+  CHECK(layout.buttonCount == 8);
+  CHECK(layout.hat.present());
+  // The buttons sit after the four axis bytes AND the hat's padding, which is
+  // the offset a parser that ignored Constant fields would get wrong.
+  CHECK(layout.buttons[0].bitOffset == 40);
+  CHECK(layout.reportBits == 48);
+}
+
+void testGamepadReportsReachTheDecoder() {
+  fakeble::resetWorld();
+  serveRemote(kGamepadMap, sizeof kGamepadMap);
+  CHECK(fakeble::beginHost());
+  CHECK(fakeble::connectTo(kRemote));
+
+  freeink::GamepadState state;
+  // Nothing held: the state is readable and reports no change until one comes.
+  (void)host().popGamepadState(state);
+
+  sendPad(0x08, 0x05);  // hat neutral, buttons 1 and 3
+  CHECK(host().popGamepadState(state));
+  CHECK(state.buttons == 0x05);
+  CHECK(state.hat == freeink::kHatNeutral);
+
+  // A second identical frame is NOT a change, so an app can skip a repaint.
+  sendPad(0x08, 0x05);
+  CHECK(!host().popGamepadState(state));
+  CHECK(state.buttons == 0x05);
+
+  // The hat, and a button release in the same frame.
+  sendPad(0x02, 0x00);  // hat right
+  CHECK(host().popGamepadState(state));
+  CHECK(state.hat == freeink::kHatRight);
+  CHECK(state.buttons == 0x00);
+
+  // An axis pushed fully over scales to the ends whatever the pad declared.
+  sendPad(0x08, 0x00, 0x00, 0xFF);
+  CHECK(host().popGamepadState(state));
+  CHECK(state.axes[freeink::AxisX] == freeink::kAxisMin);
+  CHECK(state.axes[freeink::AxisY] == freeink::kAxisMax);
+}
+
+// A change must not be lost because an identical frame arrived before the app
+// drained it: the changed flag is LATCHED, not overwritten per frame.
+void testAChangeIsNotHiddenByALaterIdenticalFrame() {
+  fakeble::resetWorld();
+  serveRemote(kGamepadMap, sizeof kGamepadMap);
+  CHECK(fakeble::beginHost());
+  CHECK(fakeble::connectTo(kRemote));
+  freeink::GamepadState state;
+  (void)host().popGamepadState(state);
+
+  sendPad(0x08, 0x01);  // change
+  sendPad(0x08, 0x01);  // same again, before the app looked
+  CHECK(host().popGamepadState(state));
+  CHECK(state.buttons == 0x01);
+  // And now it is drained.
+  CHECK(!host().popGamepadState(state));
+}
+
+// A keyboard is unaffected: no gamepad is reported, and keys still decode.
+void testAKeyboardIsNotAGamepad() {
+  fakeble::resetWorld();
+  serveRemote(kKeyboardMap, sizeof kKeyboardMap);
+  CHECK(fakeble::beginHost());
+  CHECK(fakeble::connectTo(kRemote));
+  CHECK(!host().hasGamepad());
+  CHECK(!host().gamepadLayout().valid);
+
+  freeink::GamepadState state;
+  CHECK(!host().popGamepadState(state));
+  CHECK(state.buttons == 0);
+
+  // The keyboard path still works, which is the point of the gamepad path not
+  // consuming the report.
+  sendKeys(0x4F);  // Right Arrow
+  freeink::KeyEvent ev{};
+  bool got = false;
+  while (host().popKey(ev)) {
+    if (ev.pressed && ev.keycode == 0x4F) got = true;
+  }
+  CHECK(got);
+}
+
+// A dropped link takes its layout with it. Otherwise hasGamepad() stays true
+// with no device, and the NEXT pad's reports would be decoded through the
+// previous pad's bit offsets.
+void testALostLinkForgetsTheGamepad() {
+  fakeble::resetWorld();
+  serveRemote(kGamepadMap, sizeof kGamepadMap);
+  CHECK(fakeble::beginHost());
+  CHECK(fakeble::connectTo(kRemote));
+  CHECK(host().hasGamepad());
+  sendPad(0x08, 0x03);
+  freeink::GamepadState state;
+  CHECK(host().popGamepadState(state));
+  CHECK(state.buttons == 0x03);
+
+  fakeble::peerDisconnect();
+  CHECK(!host().hasGamepad());
+  CHECK(!host().gamepadLayout().valid);
+  // And the state is cleared, so a stale "button held" cannot survive the drop.
+  (void)host().popGamepadState(state);
+  CHECK(state.buttons == 0);
+  CHECK(state.hat == freeink::kHatNeutral);
+}
+
+
 int main() {
+  testAGamepadsReportMapReachesTheParser();
+  testGamepadReportsReachTheDecoder();
+  testAChangeIsNotHiddenByALaterIdenticalFrame();
+  testAKeyboardIsNotAGamepad();
+  testALostLinkForgetsTheGamepad();
   testAGamepadAppearanceIsListedWithoutTheHidServiceUuid();
   testANonInputAppearanceWithNoNameIsNotListed();
   testSortingPutsTheStrongestSignalFirst();

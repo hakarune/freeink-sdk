@@ -376,6 +376,7 @@ bool setupHid(NimBLEClient* client) {
       NimBLEAttValue v = rmap->readValue();
       parseReportMapHints(v.data(), v.size());
       g_bareKeys = bareKeysOf(v.data(), v.size());
+      self().onReportMapIngest(v.data(), v.size());
 #if FREEINK_BLE_HID_REPORT_DEBUG
       Serial.printf("[BleHid] report map: kbd=%d consumer=%d preferredByte=%d bareKeysLen=%u len=%u\n",
                     g_hasKeyboardPage, g_hasConsumerPage, (int)g_preferredByteIndex, (unsigned)g_bareKeys.len,
@@ -1171,6 +1172,31 @@ void BleKeyboardHost::onReportIngest(const uint8_t* data, size_t len) {
   }
 #endif
 
+  // --- Gamepad path ----------------------------------------------------------
+  //
+  // Tried BEFORE the keyboard normalisation below, and it does not consume the
+  // report: a pad that also publishes a keyboard report is read by both paths,
+  // each refusing what is not its own report id. The decoder checks the id, so
+  // this is safe to attempt on every frame.
+  if (gamepadLayout_.valid) {
+    // The id is the first byte when the frame carries one. A layout that
+    // declared no id (reportId 0) is matched by a frame with no id byte.
+    const bool framed = gamepadLayout_.reportId != 0;
+    const uint8_t id = framed && len > 0 ? data[0] : 0;
+    const uint8_t* payload = framed ? data + 1 : data;
+    const size_t payloadLen = framed ? (len > 0 ? len - 1 : 0) : len;
+    GamepadState next{};
+    if (decodeGamepadReport(gamepadLayout_, id, payload, payloadLen, next)) {
+      const bool changed = next.buttons != gamepadState_.buttons || next.hat != gamepadState_.hat ||
+                           next.axes[0] != gamepadState_.axes[0] || next.axes[1] != gamepadState_.axes[1] ||
+                           next.axes[2] != gamepadState_.axes[2] || next.axes[3] != gamepadState_.axes[3];
+      gamepadState_ = next;
+      // Latched, not overwritten: a frame that changed must not be hidden by a
+      // later identical one arriving before the app drained it.
+      if (changed) gamepadChanged_ = true;
+    }
+  }
+
   // Normalize: strip a leading report id (len 9). Boot/report-protocol keyboard
   // reports are [mod][reserved][k0..k5] (8 bytes) or a compact [mod][k0..k5] (7).
   const uint8_t* p = data;
@@ -1403,6 +1429,29 @@ void BleKeyboardHost::sortDevicesByRssi() {
   portEXIT_CRITICAL(&g_mux);
 }
 
+void BleKeyboardHost::onReportMapIngest(const uint8_t* map, const size_t len) {
+  // A descriptor with no gamepad leaves the layout invalid, and then every
+  // gamepad path is inert: a keyboard or a page turner is unaffected.
+  if (map == nullptr || !parseGamepadReportMap(map, len, gamepadLayout_)) gamepadLayout_ = GamepadLayout{};
+  gamepadState_ = GamepadState{};
+  gamepadChanged_ = false;
+#if FREEINK_BLE_HID_REPORT_DEBUG
+  if (gamepadLayout_.valid) {
+    Serial.printf("[BleHid] gamepad: reportId=%u buttons=%u hat=%d bits=%u\n", gamepadLayout_.reportId,
+                  gamepadLayout_.buttonCount, gamepadLayout_.hat.present() ? 1 : 0, gamepadLayout_.reportBits);
+  }
+#endif
+}
+
+bool BleKeyboardHost::popGamepadState(GamepadState& out) {
+  portENTER_CRITICAL(&g_mux);
+  out = gamepadState_;
+  const bool changed = gamepadChanged_;
+  gamepadChanged_ = false;
+  portEXIT_CRITICAL(&g_mux);
+  return changed;
+}
+
 void BleKeyboardHost::onScanResultIngest(const char* addr, const char* name, int rssi, uint8_t type, bool hid,
                                          bool connectable) {
   if (!addr) return;
@@ -1571,6 +1620,12 @@ void BleKeyboardHost::onLinkUp(const char* addr, const char* name, uint8_t type)
 }
 
 void BleKeyboardHost::onLinkDown() {
+  // A dropped link takes its gamepad with it: a layout left behind would make
+  // hasGamepad() true with no device, and the next pad's reports would be
+  // decoded through the previous pad's offsets.
+  gamepadLayout_ = GamepadLayout{};
+  gamepadState_ = GamepadState{};
+  gamepadChanged_ = false;
   portENTER_CRITICAL(&g_mux);
   // The selected peer's link dropped on its own (disconnect() clears the plan
   // first): a fresh bounded plan brings it back.
@@ -1715,6 +1770,11 @@ void BleKeyboardHost::forget(const char*) {}
 bool BleKeyboardHost::popKey(KeyEvent&) { return false; }
 bool BleKeyboardHost::popRawButton(RawButtonEvent&) { return false; }
 void BleKeyboardHost::sortDevicesByRssi() {}
+void BleKeyboardHost::onReportMapIngest(const uint8_t*, size_t) {}
+bool BleKeyboardHost::popGamepadState(GamepadState& out) {
+  out = GamepadState{};
+  return false;
+}
 void BleKeyboardHost::onScanResultIngest(const char*, const char*, int, uint8_t, bool, bool) {}
 void BleKeyboardHost::onReportIngest(const uint8_t*, size_t) {}
 void BleKeyboardHost::onLinkUp(const char*, const char*, uint8_t) {}

@@ -23,6 +23,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "HidGamepad.h"
+
 #include <atomic>
 
 namespace freeink {
@@ -228,11 +230,33 @@ class BleKeyboardHost {
   // ring is full the whole press is dropped, never a release alone.
   bool popRawButton(RawButtonEvent& out);
 
+  // --- Gamepads -------------------------------------------------------------
+  //
+  // A gamepad is LEVEL state, not a stream of edges: what an app wants is "what
+  // is held right now", so this is one latest-state slot rather than a ring.
+  // The keyboard rings stay as they are -- a key is an edge and a dropped one
+  // is a lost keystroke, while a dropped gamepad frame is simply superseded by
+  // the next one 8ms later.
+  //
+  // True when the connected device's report map described a gamepad or joystick.
+  bool hasGamepad() const { return gamepadLayout_.valid; }
+  // The parsed layout, for a mapping screen that wants to know how many buttons
+  // and axes the pad actually has.
+  const GamepadLayout& gamepadLayout() const { return gamepadLayout_; }
+  // The latest state, and whether it CHANGED since the last call. False means
+  // nothing new, so an app can skip a repaint; `out` is filled either way, so a
+  // caller that just wants the current state can ignore the return.
+  bool popGamepadState(GamepadState& out);
+
   // --- Internal: called by the NimBLE backend (not for app use). These keep the
   // public header free of NimBLE types — the .cpp translates BLE objects into
   // these plain calls. -------------------------------------------------------
   void onScanResultIngest(const char* addr, const char* name, int rssi, uint8_t type, bool hid, bool connectable);
   void onReportIngest(const uint8_t* data, size_t len);
+  // The HID Report Map, at connect. Parses the gamepad layout out of it; a
+  // descriptor with no gamepad leaves the layout invalid and every gamepad path
+  // inert, so a keyboard is unaffected.
+  void onReportMapIngest(const uint8_t* map, size_t len);
   void onLinkUp(const char* addr, const char* name, uint8_t type);
   void onLinkDown();
   void onConnectFailed(const char* reason);
@@ -292,6 +316,12 @@ class BleKeyboardHost {
   RawButtonEvent rawRing_[kRawQueueLen];
   volatile uint8_t rawHead_ = 0;
   volatile uint8_t rawTail_ = 0;
+
+  // The gamepad, parsed from the report map at connect and decoded from each
+  // report. One slot, not a ring: see popGamepadState().
+  GamepadLayout gamepadLayout_{};
+  GamepadState gamepadState_{};
+  volatile bool gamepadChanged_ = false;
   uint32_t rawCode_ = 0;
   uint8_t rawReports_ = 0;
   bool rawDropped_ = false;  // rawCode_'s press was dropped: its release is not sent either
