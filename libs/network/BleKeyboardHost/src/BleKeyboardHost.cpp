@@ -35,7 +35,18 @@ namespace freeink {
 namespace {
 
 constexpr uint16_t kHidService = 0x1812;
+// The HID appearances worth listing. A keyboard was the only one this host
+// cared about; a gamepad and a joystick are the ones CrossBoy's Game Boy app
+// needs, and plenty of pads advertise an appearance without the HID service
+// UUID in their primary advertisement (the Stadia among them).
 constexpr uint16_t kAppearanceKeyboard = 0x03C1;
+constexpr uint16_t kAppearanceJoystick = 0x03C3;
+constexpr uint16_t kAppearanceGamepad = 0x03C4;
+
+constexpr bool isHidAppearance(const uint16_t appearance) {
+  return appearance == kAppearanceKeyboard || appearance == kAppearanceJoystick ||
+         appearance == kAppearanceGamepad;
+}
 constexpr uint16_t kCharReport = 0x2A4D;
 constexpr uint16_t kCharProtocolMode = 0x2A4E;
 constexpr uint16_t kCharBootKbdInput = 0x2A22;
@@ -533,9 +544,9 @@ class ScanCB : public NimBLEScanCallbacks {
     const uint8_t type = dev->getAddress().getType();
     const int rssi = dev->getRSSI();
     const uint16_t appearance = dev->haveAppearance() ? dev->getAppearance() : 0;
-    const bool keyboardAppearance = appearance == kAppearanceKeyboard;
+    const bool hidAppearance = isHidAppearance(appearance);
     const bool connectable = dev->isConnectable();
-    const bool hid = dev->isAdvertisingService(NimBLEUUID(kHidService)) || keyboardAppearance;
+    const bool hid = dev->isAdvertisingService(NimBLEUUID(kHidService)) || hidAppearance;
 #if FREEINK_BLE_HID_SCAN_DEBUG
     if (named || hid || connectable) {
       Serial.printf("[BLE adv] %s  name='%s'  rssi=%d  hid=%d  app=0x%04x  conn=%d  addrType=%u",
@@ -1375,6 +1386,23 @@ void BleKeyboardHost::ingestRawEdge(const uint8_t* data, size_t len, const uint3
   portEXIT_CRITICAL(&g_mux);
 }
 
+// Strongest first, stable within equal RSSI so the order does not shuffle
+// between calls. Insertion sort: the list is at most kMaxDiscovered and this
+// runs once before a picker is drawn.
+void BleKeyboardHost::sortDevicesByRssi() {
+  portENTER_CRITICAL(&g_mux);
+  for (uint8_t i = 1; i < deviceCount_; ++i) {
+    DiscoveredDevice key = devices_[i];
+    int j = static_cast<int>(i) - 1;
+    while (j >= 0 && devices_[j].rssi < key.rssi) {
+      devices_[j + 1] = devices_[j];
+      --j;
+    }
+    devices_[j + 1] = key;
+  }
+  portEXIT_CRITICAL(&g_mux);
+}
+
 void BleKeyboardHost::onScanResultIngest(const char* addr, const char* name, int rssi, uint8_t type, bool hid,
                                          bool connectable) {
   if (!addr) return;
@@ -1686,6 +1714,7 @@ const PairedHidDevice& BleKeyboardHost::paired(uint8_t) const {
 void BleKeyboardHost::forget(const char*) {}
 bool BleKeyboardHost::popKey(KeyEvent&) { return false; }
 bool BleKeyboardHost::popRawButton(RawButtonEvent&) { return false; }
+void BleKeyboardHost::sortDevicesByRssi() {}
 void BleKeyboardHost::onScanResultIngest(const char*, const char*, int, uint8_t, bool, bool) {}
 void BleKeyboardHost::onReportIngest(const uint8_t*, size_t) {}
 void BleKeyboardHost::onLinkUp(const char*, const char*, uint8_t) {}

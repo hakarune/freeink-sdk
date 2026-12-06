@@ -110,7 +110,11 @@ using PairedKeyboard = PairedHidDevice;  // Backward-compatible SDK name.
 
 class BleKeyboardHost {
  public:
-  static constexpr uint8_t kMaxDiscovered = 24;
+  // 32, up from 24. A gamepad scan runs in a room that also holds phones,
+  // earbuds and beacons, and the pad is often the weakest thing in it: the
+  // evict-the-weakest rule below protects a near device, not an interesting
+  // one. Eight more entries is 8 * sizeof(DiscoveredDevice), about 480 bytes.
+  static constexpr uint8_t kMaxDiscovered = 32;
   static constexpr uint8_t kMaxBonds = 4;
   static constexpr uint8_t kKeyQueueLen = 16;
   // Eight presses with their releases, plus the slot that tells a full ring from
@@ -159,6 +163,11 @@ class BleKeyboardHost {
   bool isScanning() const { return scanning_; }
   uint8_t deviceCount() const { return deviceCount_; }
   const DiscoveredDevice& device(uint8_t i) const;
+  // Order the list strongest-RSSI first, so the pad in your hand is at the top
+  // rather than wherever the advertisement happened to arrive. Call before
+  // drawing a picker; the scan itself does not sort, because reordering under a
+  // finger is how a tap opens the wrong device.
+  void sortDevicesByRssi();
   // Free scan bookkeeping after connecting, to reclaim RAM while writing.
   void releaseScanResults();
 

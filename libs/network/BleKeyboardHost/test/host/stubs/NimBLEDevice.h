@@ -154,15 +154,22 @@ class NimBLEAdvertisedDevice {
   bool haveName() const { return !name_.empty(); }
   std::string getName() const { return name_; }
   int getRSSI() const { return rssi_; }
-  bool haveAppearance() const { return false; }
-  uint16_t getAppearance() const { return 0; }
-  bool isAdvertisingService(const NimBLEUUID& uuid) const { return uuid.value16() == 0x1812; }
+  // Settable, so a test can advertise a gamepad APPEARANCE with no HID service
+  // UUID -- which is how several pads, the Stadia included, actually advertise.
+  bool haveAppearance() const { return haveAppearance_; }
+  uint16_t getAppearance() const { return appearance_; }
+  bool isAdvertisingService(const NimBLEUUID& uuid) const {
+    return advertisesHidService_ && uuid.value16() == 0x1812;
+  }
   bool isConnectable() const { return connectable_; }
 
  private:
   NimBLEAddress address_;
   std::string name_;
   int rssi_ = -60;
+  bool haveAppearance_ = false;
+  uint16_t appearance_ = 0;
+  bool advertisesHidService_ = true;
   bool connectable_ = true;
   friend struct fakeble::FakeState;
 };

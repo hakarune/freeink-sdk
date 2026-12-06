@@ -46,6 +46,11 @@ void setValue(int index, const uint8_t* data, size_t len);
 bool notify(int index, const uint8_t* data, size_t len);
 
 void advertise(const char* addr, const char* name, bool connectable = true);
+// An advertiser with a chosen appearance, RSSI, and whether it carries the HID
+// service UUID at all. A gamepad that advertises only an appearance is the case
+// the scan filter was widened for.
+void advertiseAs(const char* addr, const char* name, uint16_t appearance, int rssi, bool advertisesHidService,
+                 bool connectable = true);
 // The scan in progress runs out of time, as a timed NimBLE scan does.
 void endScan();
 // Whether the last scan was started active (with scan requests).

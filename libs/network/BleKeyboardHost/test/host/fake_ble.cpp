@@ -255,6 +255,24 @@ struct FakeState {
     scan.callbacks_->onResult(&dev);
   }
 
+  void advertiseAs(const char* addr, const char* name, const uint16_t appearance, const int rssi,
+                   const bool advertisesHidService, const bool connectable) {
+    if (!scan.scanning_ || scan.callbacks_ == nullptr) return;
+    if (scan.maxResults_ != 0 &&
+        std::find(scan.retained_.begin(), scan.retained_.end(), addr) == scan.retained_.end()) {
+      scan.retained_.emplace_back(addr);
+    }
+    NimBLEAdvertisedDevice dev;
+    dev.address_ = NimBLEAddress(std::string(addr), 0);
+    dev.name_ = name != nullptr ? name : "";
+    dev.connectable_ = connectable;
+    dev.rssi_ = rssi;
+    dev.haveAppearance_ = appearance != 0;
+    dev.appearance_ = appearance;
+    dev.advertisesHidService_ = advertisesHidService;
+    scan.callbacks_->onResult(&dev);
+  }
+
   size_t retained() const { return scan.retained_.size(); }
 
   void finishDisconnect() {
@@ -341,6 +359,10 @@ void setValue(int index, const uint8_t* data, size_t len) { state().set(index, d
 bool notify(int index, const uint8_t* data, size_t len) { return state().notify(index, data, len); }
 
 void advertise(const char* addr, const char* name, bool connectable) { state().advertise(addr, name, connectable); }
+void advertiseAs(const char* addr, const char* name, uint16_t appearance, int rssi, bool advertisesHidService,
+                 bool connectable) {
+  state().advertiseAs(addr, name, appearance, rssi, advertisesHidService, connectable);
+}
 void endScan() { state().scan.stop(); }
 bool scanIsActive() { return state().scan.isActiveScan(); }
 bool scanFiltersDuplicates() { return state().scan.filtersDuplicates(); }
