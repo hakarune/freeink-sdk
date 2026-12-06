@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <cassert>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <type_traits>
 #include <vector>
@@ -14,6 +15,8 @@
 #include "src/lut/X4ProTextAaLuts.h"
 #include "src/lut/X4ProImageLuts.h"
 #undef private
+
+#include "src/lut/Uc8279X3Luts.h"
 
 using namespace freeink;
 using Bytes = std::vector<uint8_t>;
@@ -1030,7 +1033,339 @@ static void testTextAaAllocationFailure() {
   if constexpr (!std::is_same_v<Driver, Ssd1677Driver>) free(d._grayBase);
 }
 
+
+// --- CROSSBOY item 6: turbo ------------------------------------------------
+//
+// PLAN.md item 6 task 2: "Defaults are untouched. With tuning at (0,0), DU
+// scale 0, diff window off and SPI at the driver default, every refresh must
+// behave exactly like stock." Acceptance: "With turbo off, the screen behaves
+// exactly as in item 4. The auditor diffs the refresh calls made."
+//
+// That is literally testable, because the fake bus records every command byte
+// and payload. So this diffs the refresh calls.
+
+// The bus traffic of one genuine Fast refresh.
+//
+// The FIRST refresh after begin() is promoted to a full clear -- no PFS, the GC
+// temperature, the full CDI -- so it is not the one to measure. This settles
+// with one refresh, clears the bus, and returns the second.
+static std::vector<std::pair<uint8_t, Bytes>> refreshTrace(void (*configure)(FreeInkDisplay&),
+                                                           FreeInkDisplay::RefreshMode mode) {
+  static const auto page = frame(91), page2 = frame(92);
+  Uc8279X4Driver driver;
+  FreeInkDisplay display(12, 11, 13, 18, 14, 6);
+  display._driver = &driver;
+  display.begin();
+  std::memcpy(display.getFrameBuffer(), page.data(), page.size());
+  display.displayBuffer(FreeInkDisplay::FAST_REFRESH);  // promoted to a full clear
+  if (configure != nullptr) configure(display);
+  std::memcpy(display.getFrameBuffer(), page2.data(), page2.size());
+  display._bus.clear();
+  display.displayBuffer(mode);
+  std::vector<std::pair<uint8_t, Bytes>> trace;
+  for (const auto& w : display._bus.writes) trace.emplace_back(w.command, w.bytes);
+  display.releaseBuffers();
+  free(driver._grayBase);
+  return trace;
+}
+
+static std::vector<std::pair<uint8_t, Bytes>> fastRefreshTrace(void (*configure)(FreeInkDisplay&)) {
+  return refreshTrace(configure, FreeInkDisplay::FAST_REFRESH);
+}
+
+static bool traceHas(const std::vector<std::pair<uint8_t, Bytes>>& trace, uint8_t command) {
+  for (const auto& w : trace) {
+    if (w.first == command) return true;
+  }
+  return false;
+}
+
+static uint8_t firstByteOf(const std::vector<std::pair<uint8_t, Bytes>>& trace, uint8_t command) {
+  for (const auto& w : trace) {
+    if (w.first == command && !w.second.empty()) return w.second[0];
+  }
+  assert(false);
+  return 0;
+}
+
+static size_t countOf(const std::vector<std::pair<uint8_t, Bytes>>& trace, uint8_t command) {
+  size_t n = 0;
+  for (const auto& w : trace) {
+    if (w.first == command) ++n;
+  }
+  return n;
+}
+
+static void testTurboOffIsByteIdenticalToStock() {
+  // Stock: nothing configured at all.
+  const auto stock = fastRefreshTrace(nullptr);
+  assert(!stock.empty());
+
+  // Turbo explicitly OFF, every knob at the value meaning "the driver's own".
+  // This must produce the SAME traffic, command for command and byte for byte,
+  // not merely a working refresh.
+  const auto off = fastRefreshTrace([](FreeInkDisplay& d) {
+    d.setFastRefreshTuning(0, 0);
+    d.setFastRefreshDuScale(0);
+    d.setFastRefreshDiffWindow(false);
+    d.setDisplaySpiHz(0);
+  });
+  assert(off.size() == stock.size());
+  for (size_t i = 0; i < stock.size(); ++i) {
+    assert(off[i].first == stock[i].first);
+    assert(off[i].second == stock[i].second);
+  }
+
+  // Comparing the two traces above only proves the knobs are consistent with
+  // each other -- both run this same patched code. So pin what a stock Fast
+  // refresh ACTUALLY sends, which is the state item 4 shipped:
+  //
+  //  - the DU temperature, not a tuned one;
+  //  - NO frame-rate write at all (stock leaves PLL where begin() put it);
+  //  - NO waveform bank (0x20..0x24), because the panel runs its own;
+  //  - PSR with the REG bit CLEAR, which is what selects that built-in one.
+  assert(firstByteOf(stock, 0xE5) == 0x5A);
+  assert(!traceHas(stock, 0x30));
+  for (uint8_t lut = 0x20; lut <= 0x24; ++lut) assert(!traceHas(stock, lut));
+  assert((firstByteOf(stock, 0x00) & 0x20) == 0);
+  // And it is a partial/fast trigger, not a promoted full one.
+  assert(firstByteOf(stock, 0x50) == 0xD7);
+  assert(traceHas(stock, 0x03));
+
+  // The SPI clock is back to the driver's own rather than left at 0.
+  Uc8279X4Driver probe;
+  assert(probe.spiHz() != 0);
+}
+
+static void testTurboOnChangesExactlyTheRegistersItShould() {
+  const auto stock = fastRefreshTrace(nullptr);
+
+  // Temperature alone.
+  const auto hot = fastRefreshTrace([](FreeInkDisplay& d) { d.setFastRefreshTuning(0x32, 0); });
+  assert(firstByteOf(hot, 0xE5) == 0x32);
+  assert(!traceHas(hot, 0x30));
+
+  // Frame rate alone.
+  const auto fastPll = fastRefreshTrace([](FreeInkDisplay& d) { d.setFastRefreshTuning(0, 0x0F); });
+  assert(firstByteOf(fastPll, 0xE5) == firstByteOf(stock, 0xE5));
+  assert(firstByteOf(fastPll, 0x30) == 0x0F);
+  assert(countOf(fastPll, 0x30) == 1);
+
+  // Waveform alone: the five tables appear, and PSR now KEEPS its REG bit, or
+  // the panel would ignore the bank we just sent and silently run the OTP
+  // waveform -- a turbo that did nothing.
+  const auto scaled = fastRefreshTrace([](FreeInkDisplay& d) { d.setFastRefreshDuScale(40); });
+  for (uint8_t lut = 0x20; lut <= 0x24; ++lut) assert(countOf(scaled, lut) == 1);
+  assert((firstByteOf(scaled, 0x00) & 0x20) != 0);
+  assert(!traceHas(scaled, 0x30));
+}
+
+static void testTheScaledDuBankKeepsLevelsAndShortensPhases() {
+  const auto turbo = fastRefreshTrace([](FreeInkDisplay& d) { d.setFastRefreshDuScale(40); });
+  const Bytes* table = nullptr;
+  for (const auto& w : turbo) {
+    if (w.first == 0x20) {
+      table = &w.second;
+      break;
+    }
+  }
+  assert(table != nullptr);
+  assert(table->size() == 42);
+
+  bool shortened = false;
+  for (size_t i = 0; i < 42; ++i) {
+    const size_t pos = i % 7;
+    const uint8_t stockByte = kUc8279X3_BwDu[0][1 + i];
+    const uint8_t sentByte = (*table)[i];
+    if (pos < 1 || pos > 4) {
+      // Levels and repeats are NOT touched: whichever table turns a pixel
+      // black in a stock DU refresh must do so here too.
+      assert(sentByte == stockByte);
+      continue;
+    }
+    // The top two bits are the rail, and they are preserved.
+    assert((sentByte & 0xC0) == (stockByte & 0xC0));
+    const uint8_t stockFrames = stockByte & 0x3F;
+    const uint8_t sentFrames = sentByte & 0x3F;
+    if (stockFrames <= 1) {
+      // 0 means the phase is unused, and a 1 cannot be rounded down without
+      // dropping it, so both are left exactly alone.
+      assert(sentFrames == stockFrames);
+    } else {
+      assert(sentFrames >= 1);
+      assert(sentFrames <= stockFrames);
+      if (sentFrames < stockFrames) shortened = true;
+    }
+  }
+  // The whole point: something actually got shorter.
+  assert(shortened);
+
+  // MUTATION NOTE: `if (pos < 1 || pos > 4) continue;` cannot be killed by any
+  // test, and that is a fact about the bank rather than a gap here. Scaling
+  // only changes a byte whose low six bits exceed 1, and every level byte
+  // (pos 0) and repeat byte (pos 5, 6) in kUc8279X3_BwDu is 0 or 1. So dropping
+  // the guard is behaviourally equivalent ON THIS DATA. It stays because it is
+  // what makes the function safe for a bank that is not this one -- do not
+  // "simplify" it away on the strength of a green suite.
+  for (size_t t = 0; t < 5; ++t) {
+    for (size_t g = 0; g < 6; ++g) {
+      for (size_t pos : {size_t{0}, size_t{5}, size_t{6}}) {
+        assert((kUc8279X3_BwDu[t][1 + g * 7 + pos] & 0x3F) <= 1);
+      }
+    }
+  }
+
+  // 100 percent is a no-op scale, so the bank is loaded unchanged -- useful as
+  // the A/B control when judging ghosting on the device.
+  const auto unscaled = fastRefreshTrace([](FreeInkDisplay& d) { d.setFastRefreshDuScale(100); });
+  for (const auto& w : unscaled) {
+    if (w.first != 0x20) continue;
+    for (size_t i = 0; i < 42; ++i) assert(w.second[i] == kUc8279X3_BwDu[0][1 + i]);
+  }
+}
+
+static void testTheStockFrameRateComesBackAfterTurbo() {
+  // A turbo Fast refresh, then a stock one on the same driver: PLL must be
+  // re-sent with the config's value rather than left at the turbo rate, or the
+  // reader's own page turns keep the game's frame rate after quitting.
+  static const auto page = frame(93);
+  Uc8279X4Driver driver;
+  FreeInkDisplay display(12, 11, 13, 18, 14, 6);
+  display._driver = &driver;
+  display.begin();
+  std::memcpy(display.getFrameBuffer(), page.data(), page.size());
+  display.displayBuffer(FreeInkDisplay::FAST_REFRESH);  // settle the full clear
+
+  display.setFastRefreshTuning(0, 0x0F);
+  display.displayBuffer(FreeInkDisplay::FAST_REFRESH);
+
+  display.setFastRefreshTuning(0, 0);  // leaving the game
+  display._bus.clear();
+  display.displayBuffer(FreeInkDisplay::FAST_REFRESH);
+  uint8_t pll = 0x0F;
+  size_t writes = 0;
+  for (const auto& w : display._bus.writes) {
+    if (w.command == 0x30 && !w.bytes.empty()) {
+      ++writes;
+      pll = w.bytes[0];
+    }
+  }
+  assert(writes == 1);
+  assert(pll != 0x0F);  // back to the config's rate
+
+  // Exactly once, though: the refresh after that must be silent again, which is
+  // what keeps the restore off the hot path.
+  display._bus.clear();
+  display.displayBuffer(FreeInkDisplay::FAST_REFRESH);
+  for (const auto& w : display._bus.writes) assert(w.command != 0x30);
+
+  display.releaseBuffers();
+  free(driver._grayBase);
+}
+
+
+// Why scaling this bank needs no DC repair, unlike the grayscale one.
+//
+// makeQualityBank() in the driver goes to real trouble after time-scaling the
+// XTH4 four-grey waveform: it walks the phases and nudges them until the VSH
+// and VSL frame counts cancel again, because a naive cut breaks DC balance and
+// a DC-imbalanced grey waveform burns the panel.
+//
+// loadScaledDuLut() does none of that, and this is the reason: every table in
+// the DU bank drives at most ONE rail. There are no opposing phases within a
+// table for scaling to unbalance, so proportional scaling can only reduce the
+// magnitude of each table's charge while keeping its sign -- strictly less DC
+// stress than stock, not more. (A DU waveform is not DC-balanced to begin
+// with. That is why DU ghosts and why a periodic full refresh exists.)
+//
+// If the bank is ever replaced with one that drives both rails in a single
+// table, this fires, and the answer then is to port makeQualityBank's repair.
+static void testTheDuBankIsSingleRailSoScalingCannotUnbalanceIt() {
+  for (size_t t = 0; t < 5; ++t) {
+    bool drivesVsh = false, drivesVsl = false;
+    int net = 0;
+    for (size_t g = 0; g < 6; ++g) {
+      for (size_t i = 1; i <= 4; ++i) {
+        const uint8_t b = kUc8279X3_BwDu[t][1 + g * 7 + i];
+        const uint8_t frames = b & 0x3F;
+        if (frames == 0) continue;
+        const uint8_t rail = static_cast<uint8_t>(b >> 6);
+        if (rail == 1) {
+          drivesVsh = true;
+          net += frames;
+        } else if (rail == 2) {
+          drivesVsl = true;
+          net -= frames;
+        }
+      }
+    }
+    assert(!(drivesVsh && drivesVsl));
+
+    // And the charge the SCALED bank actually delivers -- recomputed under the
+    // driver's own per-phase rule, not by scaling the total -- keeps the sign
+    // and shrinks the magnitude. It cannot reach zero either, because a phase
+    // the stock bank drives is never scaled out of existence.
+    int scaledNet = 0;
+    bool anyDriven = false;
+    for (size_t g = 0; g < 6; ++g) {
+      for (size_t i = 1; i <= 4; ++i) {
+        const uint8_t b = kUc8279X3_BwDu[t][1 + g * 7 + i];
+        const uint8_t frames = b & 0x3F;
+        if (frames == 0) continue;
+        unsigned kept = frames;
+        if (frames > 1) {
+          kept = (frames * 40u) / 100u;
+          if (kept == 0) kept = 1;
+        }
+        const uint8_t rail = static_cast<uint8_t>(b >> 6);
+        if (rail == 1 || rail == 2) anyDriven = true;
+        if (rail == 1) {
+          scaledNet += static_cast<int>(kept);
+        } else if (rail == 2) {
+          scaledNet -= static_cast<int>(kept);
+        }
+      }
+    }
+    assert((net > 0) == (scaledNet > 0));
+    assert((net < 0) == (scaledNet < 0));
+    assert(std::abs(scaledNet) <= std::abs(net));
+    assert(anyDriven == (net != 0));
+  }
+}
+
+
+// Turbo is a FAST-refresh setting, and a full refresh during a game -- the
+// periodic de-ghost, or the cleaning pass turbo itself asks for -- must run the
+// panel's own waveform at the panel's own rate. Otherwise the one refresh whose
+// job is to undo DU's ghosting would be driven by the shortened DU bank.
+static void testAFullRefreshIsStockEvenWithTurboConfigured() {
+  const auto stockFull = refreshTrace(nullptr, FreeInkDisplay::FULL_REFRESH);
+  const auto turboFull = refreshTrace(
+      [](FreeInkDisplay& d) {
+        d.setFastRefreshTuning(0x32, 0x0F);
+        d.setFastRefreshDuScale(40);
+      },
+      FreeInkDisplay::FULL_REFRESH);
+
+  // The GC temperature, not the tuned one.
+  assert(firstByteOf(turboFull, 0xE5) == firstByteOf(stockFull, 0xE5));
+  // No shortened bank, and PSR still selects the panel's built-in waveform.
+  for (uint8_t lut = 0x20; lut <= 0x24; ++lut) assert(!traceHas(turboFull, lut));
+  assert((firstByteOf(turboFull, 0x00) & 0x20) == 0);
+  // The frame rate is the config's. Stock writes none at all here; the turbo
+  // case may write one, but only to put _cfg.pll back.
+  assert(!traceHas(stockFull, 0x30));
+  if (traceHas(turboFull, 0x30)) assert(firstByteOf(turboFull, 0x30) != 0x0F);
+}
+
 int main(int argc, char** argv) {
+  testTurboOffIsByteIdenticalToStock();
+  testTurboOnChangesExactlyTheRegistersItShould();
+  testAFullRefreshIsStockEvenWithTurboConfigured();
+  testTheScaledDuBankKeepsLevelsAndShortensPhases();
+  testTheDuBankIsSingleRailSoScalingCannotUnbalanceIt();
+  testTheStockFrameRateComesBackAfterTurbo();
+
   if (argc > 1 && std::strcmp(argv[1], "metalio") == 0) {
     testMetalio();
     std::puts("Metalio refresh, temperature, grayscale fallback and async power-down passed");

@@ -181,6 +181,47 @@ class Uc8279X4Driver : public PanelDriver {
   bool _pendingRefresh = false;
   bool _pendingTurnOff = false;
   bool _pendingPartial = false;
+  // --- CROSSBOY item 6: turbo ------------------------------------------------
+  //
+  // Ported from Ink-boy, minus two things. `_diffWindow` (its changed-rectangle
+  // refresh) is NOT here: this driver already has displayWindow() for that, and
+  // merging two implementations of the same behaviour needs the panel to judge
+  // against. Pulse drive is not here either -- PLAN.md says port it only if the
+  // emulator uses it, and it does not.
+  //
+  // Game-mode Fast tuning. 0 means "the config's own value", so the stock path
+  // is unchanged by construction rather than by a branch somebody has to keep
+  // right.
+  //
+  // `_pllWritten` is the TURBO rate currently latched in the panel, and 0 means
+  // "whatever begin() wrote". It is not a cache of the last byte sent: stock
+  // never writes PLL during a refresh at all, so 0 == 0 writes nothing and a
+  // turbo-off refresh is byte-identical to the pre-turbo driver. It is reset
+  // wherever something else puts _cfg.pll back -- begin(), the text-AA tail and
+  // the grayscale tail -- because the panel is then at the config's rate and
+  // the next Fast refresh has to re-arm turbo rather than assume it held.
+  uint8_t _tuneTsset = 0;
+  uint8_t _tunePll = 0;
+  uint8_t _pllWritten = 0;
+  // Fast refreshes run the stock X3 UC8279 DU bank with every phase's frame
+  // count scaled to this percentage (0 = the panel's own OTP waveform).
+  uint8_t _duScalePct = 0;
+  void loadScaledDuLut(EpdBus& bus, uint8_t percent);
+  // lastRefreshTimings() is deliberately NOT overridden. Measuring the phases
+  // means threading a clock through every step of the refresh path, which is
+  // the bulk of Ink-boy's driver diff and is instrumentation rather than
+  // behaviour. The base returns false -- "this driver does not measure it" --
+  // which is true, and a refresh meter (PLAN.md item 6 task 5) is the thing
+  // that would need it.
+
+ public:
+  void setFastRefreshTuning(uint8_t tsset, uint8_t pll) override {
+    _tuneTsset = tsset;
+    _tunePll = pll;
+  }
+  void setFastRefreshDuScale(uint8_t percent) override { _duScalePct = percent; }
+
+ private:
   // Set by displayWindow() for the duration of one refresh; consumed by
   // displayStart() when it builds the PTL (0x90) descriptor.
   bool _winActive = false;

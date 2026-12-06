@@ -279,6 +279,9 @@ void Uc8279X4Driver::initController(EpdBus& bus) {
   if (!BoardConfig::isX4Classic()) {
     bus.cmd(CMD_PLL);
     bus.data(_cfg.pll);
+    // CROSSBOY turbo: the panel is back at the config's rate, so the turbo
+    // cache must agree or the next Fast refresh would skip re-arming it.
+    _pllWritten = 0;
   }
 
   bus.cmd(CMD_GATE_SCAN);
@@ -473,7 +476,27 @@ void Uc8279X4Driver::startBwRefresh(EpdBus& bus, bool fast) {
   bus.cmd(CMD_CCSET);
   bus.data(_cfg.ccset);  // 0x02
   bus.cmd(CMD_TSSET);
-  bus.data(fast ? _cfg.tssetFast : _cfg.tsset);  // DU 0x5A / GC 0x1E
+  // CROSSBOY turbo: a game may force another temperature for Fast refreshes.
+  // _tuneTsset is 0 unless turbo set it, so the stock byte is unchanged.
+  bus.data(fast ? (_tuneTsset ? _tuneTsset : _cfg.tssetFast) : _cfg.tsset);  // DU 0x5A / GC 0x1E
+  // CROSSBOY turbo: and another frame rate, restored for every other refresh.
+  //
+  // _pllWritten is the turbo rate currently latched in the panel, or 0 for "the
+  // one begin() wrote". Stock never touches PLL here, so with turbo off both
+  // sides are 0 and NOTHING is written -- the refresh is byte-identical to
+  // before this patch. Leaving a game writes _cfg.pll back exactly once.
+  if (!BoardConfig::isX4Classic()) {
+    const uint8_t pll = fast ? _tunePll : 0;
+    if (pll != _pllWritten) {
+      bus.cmd(CMD_PLL);
+      bus.data(pll != 0 ? pll : _cfg.pll);
+      _pllWritten = pll;
+    }
+  }
+  // CROSSBOY turbo: Fast refreshes may run a host-loaded, shortened DU
+  // waveform instead of the panel's built-in one.
+  const bool externalDu = fast && _duScalePct != 0;
+  if (externalDu) loadScaledDuLut(bus, _duScalePct);
   if (fast) {
     bus.cmd(CMD_PFS);
     bus.data(_cfg.pfs);  // 0x03 <- 0x20
@@ -508,7 +531,10 @@ void Uc8279X4Driver::startBwRefresh(EpdBus& bus, bool fast) {
     bus.data(0x01);
   }
   bus.cmd(CMD_PANEL_SETTING);
-  bus.data(static_cast<uint8_t>(_cfg.psr0 & 0xDF));  // REG cleared -> OTP (0x13)
+  // REG cleared -> OTP (0x13). CROSSBOY turbo: REG is KEPT when a scaled DU
+  // bank was just loaded, or the panel would ignore it and run the OTP
+  // waveform -- a turbo that silently did nothing.
+  bus.data(externalDu ? _cfg.psr0 : static_cast<uint8_t>(_cfg.psr0 & 0xDF));
   bus.data(_cfg.psr1);
   bus.cmd(CMD_DISPLAY_REFRESH);
   // Confirm the waveform started (BUSY dropped) before returning, so
@@ -755,6 +781,9 @@ void Uc8279X4Driver::displayGray(EpdBus& bus, const uint8_t* fb, bool turnOff, c
     _textAa.finish(15, -2, -2, -20);
     bus.cmd(CMD_PLL);
     bus.data(_cfg.pll);
+    // CROSSBOY turbo: the panel is back at the config's rate, so the turbo
+    // cache must agree or the next Fast refresh would skip re-arming it.
+    _pllWritten = 0;
     _needFullClear = false;
     _oldPlaneValid = false;
     _redriveAfterGray = true;
@@ -823,6 +852,9 @@ void Uc8279X4Driver::displayGray(EpdBus& bus, const uint8_t* fb, bool turnOff, c
   if (imagePacket) {
     bus.cmd(CMD_PLL);
     bus.data(_cfg.pll);
+    // CROSSBOY turbo: the panel is back at the config's rate, so the turbo
+    // cache must agree or the next Fast refresh would skip re-arming it.
+    _pllWritten = 0;
     bus.cmd(CMD_PFS);
     bus.data(_cfg.pfs);
     bus.cmd(CMD_GATE_SCAN);
@@ -1000,6 +1032,37 @@ static const Uc8279X4Config& uc8279X4ActiveConfig() {
 PanelDriver& uc8279X4Driver() {
   static Uc8279X4Driver instance(uc8279X4ActiveConfig());
   return instance;
+}
+
+// CROSSBOY item 6 (from Ink-boy): the stock X3 UC8279 DU bank with every
+// phase's frame count scaled to `percent`.
+//
+// Each of the five tables is 42 bytes of seven-byte groups. Within a group,
+// bytes 1..4 are the four phase frame counts in their low six bits; byte 0 is
+// the levels and bytes 5..6 the repeat, and neither is touched. A count of 0 or
+// 1 is left alone -- 0 means the phase is unused and scaling a 1 down rounds it
+// to nothing, which would drop a phase the waveform needs.
+//
+// The levels are the bank's own, so whichever table turns a pixel black in a
+// stock DU refresh does here too; only the time spent changes.
+void Uc8279X4Driver::loadScaledDuLut(EpdBus& bus, const uint8_t percent) {
+  constexpr size_t kTableLen = 42;
+  for (size_t t = 0; t < 5; ++t) {
+    uint8_t table[kTableLen];
+    memcpy(table, &kUc8279X3_BwDu[t][1], kTableLen);
+    for (size_t i = 0; i < kTableLen; ++i) {
+      const size_t pos = i % 7;
+      if (pos < 1 || pos > 4) continue;
+      const uint8_t frames = table[i] & 0x3F;
+      if (frames <= 1) continue;
+      int scaled = (frames * percent + 50) / 100;  // rounded, not truncated
+      if (scaled < 1) scaled = 1;
+      if (scaled > 0x3F) scaled = 0x3F;
+      table[i] = static_cast<uint8_t>((table[i] & 0xC0) | scaled);
+    }
+    bus.cmd(kUc8279X3_BwDu[t][0]);
+    bus.data(table, kTableLen);
+  }
 }
 
 }  // namespace freeink
