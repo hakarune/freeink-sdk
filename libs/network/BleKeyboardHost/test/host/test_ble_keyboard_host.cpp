@@ -1172,7 +1172,144 @@ void testRemoteButtonProfiles() {
   }
 }
 
+
+// --- the gamepad scan ------------------------------------------------------
+//
+// CrossBoy PLAN.md item 5 task 1. The host listed keyboards: HID service
+// 0x1812, or appearance 0x03C1. A gamepad is neither, and plenty of pads --
+// the Stadia among them -- advertise an APPEARANCE with no HID service UUID in
+// the primary advertisement, so they never reached the list at all.
+
+namespace {
+// Find a discovered device by address, or nullptr.
+const freeink::DiscoveredDevice* found(const char* addr) {
+  for (uint8_t i = 0; i < host().deviceCount(); ++i) {
+    if (std::strcmp(host().device(i).addr, addr) == 0) return &host().device(i);
+  }
+  return nullptr;
+}
+}  // namespace
+
+void testAGamepadAppearanceIsListedWithoutTheHidServiceUuid() {
+  host().begin("test");
+  host().startScan(5000);
+
+  // The case that was invisible: a gamepad appearance, no HID service UUID,
+  // and no name either. All three at once is exactly what a Stadia in pairing
+  // mode looks like.
+  fakeble::advertiseAs("AA:BB:CC:DD:EE:11", nullptr, 0x03C4, -55, /*advertisesHidService=*/false);
+  const freeink::DiscoveredDevice* pad = found("AA:BB:CC:DD:EE:11");
+  CHECK(pad != nullptr);
+  if (pad != nullptr) {
+    CHECK(pad->hid);
+    // No name was advertised, so the list shows it by ADDRESS rather than
+    // dropping it or showing an empty row.
+    CHECK(!pad->hasName);
+    CHECK(std::strcmp(pad->name, "AA:BB:CC:DD:EE:11") == 0);
+  }
+
+  // A joystick appearance counts too.
+  fakeble::advertiseAs("AA:BB:CC:DD:EE:12", nullptr, 0x03C3, -60, false);
+  const freeink::DiscoveredDevice* stick = found("AA:BB:CC:DD:EE:12");
+  CHECK(stick != nullptr);
+  if (stick != nullptr) CHECK(stick->hid);
+
+  // And a keyboard appearance still does, which is what this host already did.
+  fakeble::advertiseAs("AA:BB:CC:DD:EE:13", nullptr, 0x03C1, -70, false);
+  const freeink::DiscoveredDevice* kb = found("AA:BB:CC:DD:EE:13");
+  CHECK(kb != nullptr);
+  if (kb != nullptr) CHECK(kb->hid);
+
+  host().stopScan();
+  host().end();
+}
+
+// An appearance that is NOT an input device, with no HID service and no name,
+// must stay out: a room full of beacons would otherwise fill the list and the
+// evict-the-weakest rule would start throwing pads away.
+void testANonInputAppearanceWithNoNameIsNotListed() {
+  host().begin("test");
+  host().startScan(5000);
+  // 0x0341 is a generic "media player" style appearance; the point is only
+  // that it is not one of the three HID ones.
+  fakeble::advertiseAs("AA:BB:CC:DD:EE:21", nullptr, 0x0341, -40, /*advertisesHidService=*/false);
+  CHECK(found("AA:BB:CC:DD:EE:21") == nullptr);
+  // The same device WITH a real name is listed, because a named advertiser is
+  // something a person can recognise and pick.
+  fakeble::advertiseAs("AA:BB:CC:DD:EE:22", "Someone's Speaker", 0x0341, -40, false);
+  const freeink::DiscoveredDevice* named = found("AA:BB:CC:DD:EE:22");
+  CHECK(named != nullptr);
+  if (named != nullptr) {
+    CHECK(named->hasName);
+    CHECK(!named->hid);
+  }
+  host().stopScan();
+  host().end();
+}
+
+// The picker wants the pad in your hand at the top, and the sort must not
+// happen during the scan: reordering a list under a finger is how a tap opens
+// the wrong device.
+void testSortingPutsTheStrongestSignalFirst() {
+  host().begin("test");
+  host().startScan(5000);
+  fakeble::advertiseAs("AA:BB:CC:DD:EE:31", "Far", 0x03C4, -90, false);
+  fakeble::advertiseAs("AA:BB:CC:DD:EE:32", "Near", 0x03C4, -40, false);
+  fakeble::advertiseAs("AA:BB:CC:DD:EE:33", "Middle", 0x03C4, -65, false);
+  CHECK(host().deviceCount() == 3);
+
+  // Arrival order, NOT signal order, until somebody asks.
+  host().sortDevicesByRssi();
+  CHECK(host().deviceCount() == 3);
+  CHECK(std::strcmp(host().device(0).name, "Near") == 0);
+  CHECK(std::strcmp(host().device(1).name, "Middle") == 0);
+  CHECK(std::strcmp(host().device(2).name, "Far") == 0);
+  // Descending throughout, which is the property rather than the three names.
+  for (uint8_t i = 1; i < host().deviceCount(); ++i) {
+    CHECK(host().device(i - 1).rssi >= host().device(i).rssi);
+  }
+  // Sorting again changes nothing: it is idempotent, so a picker may call it on
+  // every paint.
+  host().sortDevicesByRssi();
+  CHECK(std::strcmp(host().device(0).name, "Near") == 0);
+  CHECK(std::strcmp(host().device(2).name, "Far") == 0);
+
+  host().stopScan();
+  host().end();
+}
+
+// The list holds 32 now, up from 24, because a pad is often the weakest thing
+// in a room full of phones and beacons.
+void testTheListHoldsThirtyTwoAndKeepsTheStrongest() {
+  CHECK(freeink::BleKeyboardHost::kMaxDiscovered == 32);
+  host().begin("test");
+  host().startScan(5000);
+  // Fill it with weak named advertisers.
+  for (int i = 0; i < freeink::BleKeyboardHost::kMaxDiscovered; ++i) {
+    char addr[18];
+    char name[16];
+    std::snprintf(addr, sizeof(addr), "AA:BB:CC:DD:F%X:%02X", i / 16, i % 256);
+    std::snprintf(name, sizeof(name), "weak%d", i);
+    fakeble::advertiseAs(addr, name, 0, -95, false);
+  }
+  CHECK(host().deviceCount() == freeink::BleKeyboardHost::kMaxDiscovered);
+
+  // A strong gamepad arriving at a full list evicts the weakest rather than
+  // being dropped.
+  fakeble::advertiseAs("AA:BB:CC:DD:EE:99", "ThePad", 0x03C4, -35, false);
+  const freeink::DiscoveredDevice* pad = found("AA:BB:CC:DD:EE:99");
+  CHECK(pad != nullptr);
+  CHECK(host().deviceCount() == freeink::BleKeyboardHost::kMaxDiscovered);
+
+  host().stopScan();
+  host().end();
+}
+
 int main() {
+  testAGamepadAppearanceIsListedWithoutTheHidServiceUuid();
+  testANonInputAppearanceWithNoNameIsNotListed();
+  testSortingPutsTheStrongestSignalFirst();
+  testTheListHoldsThirtyTwoAndKeepsTheStrongest();
   testRemoteButtonProfiles();
   testKeyboardPressIsOneKeyEvent();
   testHidFoundByListingWhenUuidSearchFails();
