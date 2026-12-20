@@ -15,11 +15,24 @@
 #include <freertos/task.h>
 
 #include <cstdint>
+#if FREEINK_TOUCH_CST816S && (FREEINK_DEVICE_METALIO_EINK4 || FREEINK_DEVICE_METALIO_EINK4_PLUS)
+#include <atomic>
+#endif
 
 class InputManager {
  public:
   InputManager();
+  ~InputManager();
   void begin();
+  // Metalio only: capture touch every 10 ms while update()/queries stay on the main thread.
+  // Requires PSRAM. Returns false on unsupported boards or allocation failure; synchronous polling remains usable.
+  // Mutually exclusive with beginAsync(). Stop before destroying this object or changing boards.
+  bool beginBufferedTouch();
+  void endBufferedTouch();
+  // Screen transition: discard queued input and ignore an inherited contact until release.
+  void discardBufferedTouch();
+  // Capture clock of the delivered touch frame; use for downstream gesture timers.
+  uint32_t touchFrameTime() const;
   // A4: stop touch and release the shared I2C bus after all other bus users finish.
   bool prepareForDeepSleep();
   uint8_t getState();
@@ -33,6 +46,9 @@ class InputManager {
   // Current electrical level of the configured power-button GPIO, before
   // logical click/hold classification. False when the board has no such GPIO.
   bool isPowerButtonPhysicallyPressed() const;
+
+  // Sample the ADC ladder without polling touch or changing debounced button state.
+  bool isAdcLadderPhysicallyPressed();
 
   // Press edge since the previous update().
   bool wasPressed(uint8_t buttonIndex) const;
@@ -137,8 +153,8 @@ class InputManager {
   // Press edge with the touch-down position normalized in the panel's native
   // frame.
   bool wasTouchPressedAt(float& nx, float& ny) const;
-  // Off-screen capacitive page keys only; excludes physical buttons sharing
-  // BTN_UP/BTN_DOWN. Bit positions match the button indices.
+  // Off-screen capacitive page keys only; excludes physical volume buttons.
+  // Bit positions match the configured logical button indices.
   uint8_t capacitivePageButtonMask() const {
 #if FREEINK_CAP_TOUCH
     return cstVirtualButtons;
@@ -198,6 +214,9 @@ class InputManager {
   // of wasAnyPressed/Released) for resetting idle/sleep timers and restoring
   // CPU frequency. False on non-touch boards.
   bool wasTouchActivity() const;
+  // True while Metalio touch needs sampling (IRQ, held contact or Plus confirmation).
+  // Idle loops should keep polling while this is set; it does not accept a tap.
+  bool touchContactPending() const;
   // True on the press edge of the GT911 capacitive home key (controllers
   // without one never report it). Cleared each #update().
   bool wasHomeKeyPressed() const;
@@ -376,8 +395,48 @@ class InputManager {
   void pollGt911(unsigned long now);    // GT911 polled read
   void beginCst816s();
   void pollCst816s(unsigned long now);
+#if FREEINK_TOUCH_CST816S && (FREEINK_DEVICE_METALIO_EINK4 || FREEINK_DEVICE_METALIO_EINK4_PLUS)
+  struct BufferedTouchSample {
+    uint32_t atMs;
+    uint32_t generation;
+    uint8_t data[11];
+    bool ok;
+  };
+  static constexpr unsigned TOUCH_QUEUE_LENGTH = 256;  // 2.56 s at 100 Hz; overflow cancels the contact.
+  QueueHandle_t touchQueue = nullptr;
+  StaticQueue_t* touchQueueControl = nullptr;
+  uint8_t* touchQueueStorage = nullptr;
+  std::atomic<bool> touchWorkerStop{false};
+  std::atomic<bool> touchWorkerRunning{false};
+  std::atomic<bool> touchQueueOverflow{false};
+  std::atomic<uint32_t> touchGeneration{0};
+  std::atomic<uint32_t> lastCapturedContactAt{0};
+  // The Plus's expander keys (pressed-bits mask, 0 = none), mirrored by the
+  // touch sampler task every PLUS_KEY_POLL_MS. update()/power-key queries read
+  // this instead of the I2C bus so a stalled transfer cannot block input
+  // routing; the direct read remains as the fallback when no sampler runs.
+  std::atomic<uint16_t> polledPlusKeys{0};
+  uint32_t plusKeysPolledAt = 0;
+  static constexpr uint32_t PLUS_KEY_POLL_MS = 50;
+  uint32_t bufferedTouchAt = 0;
+  bool bufferedTouchWaitRelease = false;
+  uint32_t bufferedTouchWaitSince = 0;
+  bool bufferedButtonsSettling = false;
+  uint8_t bufferedPageButtons = 0;
+  static void bufferedTouchTask(void* self);
+  void captureTouchSample();
+  void pollPlusExpanderKeys();
+  uint8_t serviceBufferedTouch();
+#endif
+  void processCst816s(unsigned long now, const uint8_t* data, bool ok);
+  void classifyTouchLongPress(unsigned long now);
   uint8_t cstVirtualButtons = 0;
   unsigned long cstLastSample = 0;
+#if FREEINK_DEVICE_METALIO_EINK4_PLUS
+  bool plusContactConfirmed = false;
+  bool plusSwipeAwaitingLift = false;
+  uint8_t plusContactId = 0;
+#endif
   void beginFt5x06();
   void pollFt5x06(unsigned long now);
   bool ft5x06WriteReg(uint8_t reg, uint8_t value);
@@ -416,6 +475,9 @@ class InputManager {
   bool gslRead(uint8_t reg, uint8_t* buf, uint8_t len);
   void beginTma525c();               // Onyx Picco Parade TMA525C (I2C 0x24) init/reset
   void pollTma525c(unsigned long now);
+  enum class Tma525cReport : uint8_t { None, Contacts, Lifted };
+  Tma525cReport readTma525cReport(unsigned long now);
+  void releaseTma525c(unsigned long now);
   bool gslUploadFirmware();
 
   enum class MultiTouchGestureState : uint8_t { Idle, Tracking, Blocked };
@@ -496,7 +558,11 @@ class InputManager {
   MultiTouchGestureState multiTouchGestureState = MultiTouchGestureState::Idle;
   TrackedTouchContact multiTouchContacts[MAX_TOUCH_CONTACTS] = {};
   uint8_t trackedTouchContactCount = 0;
-  bool multiTouchRotationEligible = false;  // latched false if any frame leaves the allowed scale band
+  bool multiTouchRotationEligible = false;  // a confirmed scale change vetoes rotation
+#if FREEINK_DEVICE_METALIO_EINK4_PLUS
+  bool multiTouchRotationScaleLike = false;
+  uint32_t multiTouchRotationScaleLikeAt = 0;
+#endif
   bool touchMultiContactSequence = false;   // suppresses single-contact classifiers until full release
   bool multiTouchSwipeEvent = false;
   uint8_t multiTouchSwipeContactCount = 0;

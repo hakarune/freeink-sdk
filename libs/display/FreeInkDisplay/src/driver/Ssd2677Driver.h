@@ -48,6 +48,7 @@ class Ssd2677Driver : public PanelDriver {
   bool grayscaleWhileInverted() const override { return BoardConfig::ACTIVE.board != BoardConfig::Board::Sticky; }
   void begin(EpdBus& bus) override;
   void deepSleep(EpdBus& bus) override;
+  void imageGrayLevels(uint8_t levels[4]) const override;
   void powerOffBetweenFrames(EpdBus& bus) override;
   void display(EpdBus& bus, const uint8_t* fb, const uint8_t* prev, RefreshMode mode, bool turnOff) override;
 
@@ -75,6 +76,12 @@ class Ssd2677Driver : public PanelDriver {
   void copyGrayscaleMsb(EpdBus& bus, const uint8_t* msb) override;
   void displayGray(EpdBus& bus, const uint8_t* fb, bool turnOff, const unsigned char* lut, bool factoryMode) override;
   void cleanupGrayscaleBuffers(EpdBus& bus, const uint8_t* bw) override;
+  bool canUpdateGrayscaleWindow() const override { return _grayPending && _textAa.canUpdateWindow(); }
+  bool displayGrayscaleWindow(EpdBus& bus, const uint8_t* fb, uint16_t x, uint16_t y, uint16_t w, uint16_t h) override;
+#if FREEINK_DEVICE_PICCO
+  bool displayRetainedGrayscaleOverlay(EpdBus& bus, const uint8_t* fb, uint16_t x, uint16_t y, uint16_t w,
+                                       uint16_t h) override;
+#endif
 
  private:
   void initPanel(EpdBus& bus);
@@ -82,20 +89,26 @@ class Ssd2677Driver : public PanelDriver {
   // exclusive: clear the high bit wherever the low bit is set.
   void sendPacked(EpdBus& bus, const uint8_t* hi, const uint8_t* lo, bool exclusive = false);
   bool ensureLsb();
-  void powerOn(EpdBus& bus);
-  void powerAndRefresh(EpdBus& bus, bool turnOff);
+  void powerOn(EpdBus& bus, bool wait = true);
+  void powerOffLater(EpdBus& bus);
+  void settlePower(EpdBus& bus);
+  void startRefresh(EpdBus& bus, const unsigned char* lut);
   void refreshWith(EpdBus& bus, const unsigned char* lut, bool turnOff);
 
   X4ProTextAa _textAa;
   bool _readerRefresh = false;
   bool _afterReader = false;  // last frame presented a book page
   bool _darkBackground = false;  // facade renders inverted frames
+  bool _glassUnknown = false;    // begin() ran and nothing has been painted since
   bool _needsPowerOn = true;
+  bool _powerSettling = false;  // a power command was sent without waiting for BUSY
+  unsigned long _powerCommandMs = 0;
   bool _needsInitialFull = true;
   uint8_t _latchedWaveform = 0;  // Sticky: OTP waveform code currently latched (0 = none)
   bool _grayPending = false;
   bool _grayMaskReady = false;
   bool _absoluteGray = false;  // the current gray pass began as a complete image
+  bool _imageRetained = false;  // Picco: _old/_lsb still hold the image planes on the glass
   uint8_t* _lsb = nullptr;  // retained LSB mask: the renderer reuses its buffer for the MSB pass
   uint8_t* _old = nullptr;  // retained old plane (last displayed frame); host is single-buffer
                             // so `prev` is always null — mirror stock's obj+0x1020, seeded white

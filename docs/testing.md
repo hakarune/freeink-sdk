@@ -29,11 +29,13 @@ expander read or mode write must not leave the touch controller in reset.
 ## UI, books, credentials, and input
 
 ```sh
-sh libs/ui/FreeInkUI/test/host/run.sh
+sh libs/ui/FreeInkUI/test/host/run.sh  # runs twice: without and with FREEINK_UI_GRAY16
 sh libs/book/FreeInkBook/test/host/run.sh
 sh libs/book/ContentProtection/test/host/run.sh
 sh libs/hardware/InputManager/test/host/run.sh
 sh libs/hardware/InputManager/test/host/run_metalio.sh
+sh libs/hardware/InputManager/test/host/run_metalioplus_touch.sh
+sh libs/hardware/InputManager/test/host/run_buffered_touch.sh
 sh libs/hardware/InputManager/test/host/run_papermono.sh
 sh libs/hardware/HapticManager/test/host/run.sh
 ```
@@ -158,6 +160,7 @@ python3 libs/display/FreeInkDisplay/test/host/run_uc8279.py
 python3 libs/display/FreeInkDisplay/test/host/run_uc8279c_a4.py
 python3 libs/display/FreeInkDisplay/test/host/run_uc8253_power.py
 python3 libs/display/FreeInkDisplay/test/host/run_picco.py
+python3 libs/display/FreeInkDisplay/test/host/run_e1001.py
 ```
 
 These compile production drivers against recording buses. The Pro suite also
@@ -215,6 +218,16 @@ sh libs/network/JsonSax/test/host/run.sh
 Checks optional bounded string prefixes, unchanged default overflow handling,
 continued parsing after long strings, and rejection of oversized keys under ASan/UBSan.
 
+## Buffered Metalio touch
+
+`run_buffered_touch.sh` compiles both Metalio profiles with ASan/UBSan. It
+captures controller samples independently of UI updates and checks 1.2-second
+UI stalls, ordered taps, original gesture timestamps, swipes/holds, single-sample
+taps, bezel keys, overflow cancellation, screen-transition discard,
+internal/PSRAM allocation failure, allocation placement, cleanup, and sampler
+start/stop. The desktop task/queue adapters
+cannot prove ESP32 scheduling, I2C contention or stack headroom.
+
 ## OPDS authentication
 
 ```sh
@@ -222,7 +235,41 @@ sh libs/network/Opds/test/host/run.sh
 ```
 
 Requires host Expat headers and library. Runs the production OPDS client and
-parsers with a scripted transport under ASan/UBSan. Covers public Atom browsing
-with protected acquisitions, Basic challenge headers and OPDS documents, rejected
-credentials, OAuth login/refresh, and cross-origin challenge rejection. Device
+parsers with a scripted transport under ASan/UBSan. Covers guest-view catalogs
+that need the login sent first, protected acquisitions, Basic challenge headers
+and OPDS documents, rejected credentials, OAuth login/refresh (including after
+a rejected first Basic), and cross-origin challenge rejection. Device
 tests must still verify the consumer's download retry, cancellation, and heap.
+
+## SD save recovery and USB Drive
+
+```sh
+sh libs/hardware/SDCardManager/test/host/run.sh
+sh libs/hardware/UsbMassStorage/test/host/run.sh
+```
+
+The SD suite interrupts every save mutation and injects short writes, failed
+sync/close, failed publication and failed recovery. It checks the previous
+contents, unrelated files and successful retry. Its in-memory filesystem models
+individual operations, so power interruption inside FAT sector updates still
+requires device validation.
+
+The USB suite runs production callbacks with a model card and USB stack. It
+checks partial-sector writes and one multi-sector device call plus one checked
+sync for each aligned write buffer. Invalid ranges and read/write/sync failures
+latch `IoError` and reject subsequent I/O until a successful end/begin cycle.
+It also checks failed-eject and shutdown retry, host suspend, teardown concurrent
+with an active write, and rejection of a changed card capacity with restart
+guidance followed by successful matching-capacity retry. Late callbacks must be
+rejected before touching the card.
+
+The checked write sync is retained because Arduino USBMSC exposes no
+SYNCHRONIZE CACHE callback. Current SDCardManager transports use shared SPI
+(which already stops each multi-sector write) or synchronous SDMMC, making this
+sync a no-op. A future dedicated-SPI or buffered block device must finish each
+USB write buffer before acknowledging it; deferring sync until eject would
+weaken the write-through contract. Eject and teardown also check sync before
+releasing storage ownership.
+
+Real-device checks must include host sleep/resume, clean eject, slow writes and
+SPI/SDMMC card flush failures.
