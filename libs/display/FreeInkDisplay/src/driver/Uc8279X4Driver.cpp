@@ -315,6 +315,7 @@ void Uc8279X4Driver::begin(EpdBus& bus) {
   _absoluteInput = false;
   _directGrayPass = false;
   _oldPlaneValid = false;
+  _restoreOwed = false;
   _needFullClear = true;
   _redriveAfterGray = false;
   bus.reset(50);
@@ -334,6 +335,7 @@ void Uc8279X4Driver::begin(EpdBus& bus) {
 }
 
 void Uc8279X4Driver::display(EpdBus& bus, const uint8_t* fb, const uint8_t* prev, RefreshMode mode, bool turnOff) {
+  restoreShownPage(bus);
   // Leaving the reader: the first fast B/W screen after a text AA page runs one
   // clean (Half) refresh, which clears the page's ghost from the new screen.
   if (mode == RefreshMode::Fast && _textAa.onPanel() && !_readerRefresh) mode = RefreshMode::Half;
@@ -426,6 +428,7 @@ void Uc8279X4Driver::powerOnIfNeeded(EpdBus& bus, const char* tag, bool keepVcom
 }
 
 bool Uc8279X4Driver::displayStart(EpdBus& bus, const uint8_t* fb, const uint8_t* prev, RefreshMode mode, bool turnOff) {
+  restoreShownPage(bus);
   // Leaving the reader: the first fast B/W screen after a text AA page runs one
   // clean (Half) refresh, which clears the page's ghost from the new screen.
   if (mode == RefreshMode::Fast && _textAa.onPanel() && !_readerRefresh) mode = RefreshMode::Half;
@@ -670,8 +673,11 @@ void Uc8279X4Driver::beginGrayscale(EpdBus& bus, const uint8_t* fb, GrayscaleMod
   if (mode == GrayscaleMode::Overlay && _readerRefresh && _textAa.ready()) {
     if (fallback != RefreshMode::Fast || _needFullClear) {
       // Stock runs a full refresh asked for inside the reader as the clean
-      // text pass, which needs the shown page; otherwise it is an OTP GC.
-      if (!_needFullClear && _textAa.onPanel()) {
+      // text pass, which drives every pixel both ways and holds none. A page
+      // opened over a known B/W screen takes it too, instead of an OTP GC and
+      // then the first-page pass, which is twice the time on the panel. A Full
+      // asked for by name, or an unknown screen, still gets the GC.
+      if (!_needFullClear && (_textAa.onPanel() || (_oldPlaneValid && fallback != RefreshMode::Full))) {
         _textPolicy.requestClean();
       } else {
         display(bus, fb, nullptr, fallback, false);
@@ -807,6 +813,7 @@ void Uc8279X4Driver::displayTextPage(EpdBus& bus, bool turnOff) {
   bus.data(page == Page::Clean ? 0x97 : 0xD7);
   streamPlane(bus, CMD_DTM1, _textAa.low());
   bus.cmd(0x11);
+  _restoreOwed = false;  // both planes are this page's
   streamPlane(bus, CMD_DTM2, _textAa.high());
   bus.cmd(0x11);
   powerOnIfNeeded(bus, "8279 text power");
@@ -836,6 +843,16 @@ void Uc8279X4Driver::displayTextPage(EpdBus& bus, bool turnOff) {
     bus.waitBusy("text AA power off");
     _isScreenOn = false;
   }
+}
+
+// Both planes back to the shown text page's B/W base, before the first refresh
+// after it that is not a text page.
+void Uc8279X4Driver::restoreShownPage(EpdBus& bus) {
+  if (!_restoreOwed) return;
+  _restoreOwed = false;
+  // The shown page's white mask is ~ink(); high() holds codes (held black is 10).
+  streamPlane(bus, CMD_DTM1, _textAa.ink(), /*invert=*/true);
+  streamPlane(bus, CMD_DTM2, _textAa.ink(), /*invert=*/true);
 }
 
 void Uc8279X4Driver::finishTextPage(EpdBus& bus) {
@@ -955,6 +972,7 @@ void Uc8279X4Driver::displayGray(EpdBus& bus, const uint8_t* fb, bool turnOff, c
 
 void Uc8279X4Driver::displayGrayscaleBase(EpdBus& bus, const uint8_t* fb, RefreshMode fallback, bool turnOff) {
   if (!fb) return;
+  restoreShownPage(bus);
   // Match the UC8179 sibling: an explicit Full/Half clean, or a
   // state that can't run the non-flashing transition (first AA page / no valid
   // previous / pending full clear), takes a real B/W activation via display().
@@ -1001,6 +1019,7 @@ void Uc8279X4Driver::transitionGrayscaleBase(EpdBus& bus, const uint8_t* fb, boo
 // DTM1 and the new base in DTM2.
 void Uc8279X4Driver::runGrayscalePrecondition(EpdBus& bus) {
   if (!_oldPlaneValid || !_grayRefreshedOnce) return;
+  restoreShownPage(bus);
   bus.waitBusy(" 8279x4_gray_pre_ready");
 
   const uint16_t xEnd = static_cast<uint16_t>(_w - 1);
@@ -1050,9 +1069,9 @@ void Uc8279X4Driver::cleanupGrayscaleBuffers(EpdBus& bus, const uint8_t* bw) {
     return;
   }
   if (_textAa.onPanel()) {
-    // The shown page's white mask is ~ink(); high() holds codes (held black is 10).
-    streamPlane(bus, CMD_DTM1, _textAa.ink(), /*invert=*/true);
-    streamPlane(bus, CMD_DTM2, _textAa.ink(), /*invert=*/true);
+    // The next text page writes both planes itself, so the shown page only goes
+    // back into them once something else draws (restoreShownPage()).
+    _restoreOwed = true;
     _oldPlaneValid = true;
     return;
   }
