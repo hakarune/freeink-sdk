@@ -185,7 +185,79 @@ static void testAsyncFrame() {
   free(driver._grayBase);
 }
 
+// Hosts plan around fastRefreshNeedsHostFrame() and asyncRefreshHoldsFrameBuffer()
+// instead of asking for the X3. Pin each answer per panel selection, and pin that the
+// facade's own decisions follow it, with the same async-capable driver behind all three.
+static void testPanelPredicates() {
+  enum class Sel { X4, X3, M5 };
+  for (Sel sel : {Sel::X4, Sel::X3, Sel::M5}) {
+    Uc8179Driver driver;
+    FreeInkDisplay display(12, 11, 13, 18, 14, 6);
+    if (sel == Sel::X3) display.setDisplayX3();
+    if (sel == Sel::M5) display.setDisplayM5PaperColor();
+    assert(display.fastRefreshNeedsHostFrame() == (sel == Sel::X4));
+    assert(display.asyncRefreshHoldsFrameBuffer() == (sel == Sel::X3));
+    assert(display.asyncRefreshHoldsFrameBuffer() == display.isX3Mode());
+    display._driver = &driver;
+    display.begin();
+    const bool holds = display.asyncRefreshHoldsFrameBuffer();
+#ifdef EINK_DISPLAY_SINGLE_BUFFER_MODE
+    const auto page = frame(41);
+    std::memcpy(display.getFrameBuffer(), page.data(), page.size());
+    // No shadow where the refresh holds the frame buffer: the refresh completes first.
+    display.displayBufferAsync(FreeInkDisplay::FAST_REFRESH);
+    assert(display.isRefreshPending() == !holds);
+    assert((display._asyncShadow != nullptr) == !holds);
+    display.completeDisplay();
+    // Pending on every selection, but the finish reads the live frame buffer only there.
+    display.triggerDisplayAsync(FreeInkDisplay::FAST_REFRESH, false);
+    assert(display.isRefreshPending());
+    assert((display._pendingSingleBufferFrame == display.getFrameBuffer()) == holds);
+    display.completeDisplay();
+#else
+    (void)holds;
+    // A released secondary turns FAST into HALF only where FAST diffs against the host frame.
+    assert(display.releaseSecondaryBuffer());
+    assert(display.resolveReleasedMode(FreeInkDisplay::FAST_REFRESH) ==
+           (display.fastRefreshNeedsHostFrame() ? FreeInkDisplay::HALF_REFRESH : FreeInkDisplay::FAST_REFRESH));
+    assert(display.resolveReleasedMode(FreeInkDisplay::HALF_REFRESH) == FreeInkDisplay::HALF_REFRESH);
+    display.setSingleBufferFastDiff(true);
+    assert(display.resolveReleasedMode(FreeInkDisplay::FAST_REFRESH) == FreeInkDisplay::FAST_REFRESH);
+#endif
+    display.releaseBuffers();
+    free(driver._grayBase);
+  }
+}
+
 #ifndef EINK_DISPLAY_SINGLE_BUFFER_MODE
+// displayGrayscaleBase() shows a page without swapping the buffers. After the cleanup that ends the pass, that page
+// is what the next FAST has to diff against: the SSD1677 gets it as the RED plane.
+static void testFastAfterGrayBaseDiffsAgainstIt() {
+  const auto board = BoardConfig::ACTIVE.board;
+  BoardConfig::ACTIVE.board = BoardConfig::Board::XteinkX4;
+  Ssd1677Driver driver;
+  FreeInkDisplay display(12, 11, 13, 18, 14, 6);
+  display._driver = &driver;
+  display.begin();
+  const auto draw = [&](const Bytes& page) { std::memcpy(display.getFrameBuffer(), page.data(), page.size()); };
+  draw(frame(11));
+  display.displayBuffer(FreeInkDisplay::HALF_REFRESH);
+  const Bytes page = frame(22), next = frame(33);
+  draw(page);
+  display.displayGrayscaleBase(FreeInkDisplay::FAST_REFRESH);
+  display.cleanupGrayscaleBuffers(display.getFrameBuffer());
+  display._bus.clear();
+  draw(next);
+  display.displayBuffer(FreeInkDisplay::FAST_REFRESH);
+  std::vector<Bytes> red;
+  for (const auto& w : display._bus.writes)
+    if (w.command == 0x26 && w.bytes.size() == page.size()) red.push_back(w.bytes);
+  assert(!red.empty() && red.front() == page);
+  assert(lastPlane(display._bus, 0x24) == next);
+  display.releaseBuffers();
+  BoardConfig::ACTIVE.board = board;
+}
+
 // cleanupGrayscaleWithPreviousBuffer() only ever runs at the tail (or abort point) of a
 // grayscale plane pass, and those passes use the write framebuffer as plane scratch. So
 // frameBufferActive is the only thing that can be the displayed B/W frame: with the secondary
@@ -2468,6 +2540,7 @@ int main(int argc, char** argv) {
   testGrayscaleWindowBounds();
   testUc8179GrayShadeSplit();
   testUc8279X4WaveformSelection();
+  testPanelPredicates();
   testDirectSleep<Uc8179Driver>();
   testDirectSleep<Uc8279X4Driver>();
   testUltraChipAbsolute<Uc8179Driver>(true, 0, false);
@@ -2483,6 +2556,7 @@ int main(int argc, char** argv) {
   testAsyncFrame<Uc8179Driver>();
   testAsyncFrame<Uc8279X4Driver>();
 #ifndef EINK_DISPLAY_SINGLE_BUFFER_MODE
+  testFastAfterGrayBaseDiffsAgainstIt();
   testGrayCleanupBaseline();
 #endif
   std::puts("Pro plane bytes, transaction counts, clean refreshes, power state and async frame ownership passed");

@@ -4,6 +4,64 @@ Run these commands from the repository root. Host tests use production code
 with desktop adapters or hardware stubs; they do not require a device or PlatformIO.
 You need a C/C++ compiler with C++17 support, Python 3, and a POSIX shell.
 
+## Running the suites
+
+```sh
+python3 tools/test/run.py                             # every suite, in parallel
+python3 tools/test/run.py --changed-since origin/main # the suites your change can affect
+python3 tools/test/run.py FreeInkDisplay font         # by suite id, library or area
+python3 tools/test/run.py --list                      # the suites, their needs, the libraries they build
+```
+
+`tools/test/run.py` (Python 3.11 or newer) runs the runners that `tools/test/suites.toml` lists, several at
+once, each in its own `TMPDIR`. A suite ends in one of four states:
+
+- **PASS**
+- **FAIL**: the runner exited non-zero.
+- **ERROR**: it timed out, or exited 0 without the success line the manifest gives it, so it tested nothing.
+- **SKIP**: a program, Python module or environment variable in its `needs` is missing. It was not started.
+
+Logs go to `.cache/host-tests/logs/`. Where ccache is installed, every runner's compiler goes through it.
+
+`--changed-since REF` picks a suite when the change, committed since `REF` or in the working tree, touches
+its library, a library its runner names (see `--list`), or a file its `watches` patterns match. A change to
+`tools/test/` picks every suite.
+
+CI (`.github/workflows/host-tests.yml`) runs every suite on Ubuntu, on every pull request and push to `main`,
+with `--require-all`: a skip fails the run unless `ci_allowed_skips` lists it. A run over 5 minutes, or a
+suite over one, gives a warning (the limits are in `suites.toml`).
+
+A new runner (`libs/<area>/<Library>/test/host/run*.sh` or `run*.py`) needs an entry in `suites.toml` with
+a line it prints on success. `run.py --check`, the first CI step, fails without one.
+
+## Public headers: the build matrix
+
+```sh
+python3 tools/test/build_matrix.py                                  # every check, with c++
+python3 tools/test/build_matrix.py device cap                       # some kinds
+python3 tools/test/build_matrix.py --cxx clang++ --stdlib libc++    # as CI's second pass
+python3 tools/test/build_matrix.py --list                           # the compiles, without running them
+```
+
+`tools/test/build_matrix.py` compiles the public headers (`libs/*/*/include/**`) with `-fsyntax-only
+-Wall -Wextra -Werror` in the configurations a consumer can pick:
+
+- **alone**: each header as the only include of a file, for the X4. A header that uses a class from a header
+  it does not include fails here.
+- **device**: all headers together, once per `FREEINK_DEVICE_*` flag `BoardConfig.h` knows.
+- **env**: the configuration-dependent headers with the `-D` flags of each env in `platformio.sample.ini`.
+- **cap**: the configuration-dependent headers for the X4 and the X4 Pro, with each `FREEINK_CAP_*` forced
+  away from that device's default.
+
+The framework comes from declaration stubs in `tools/test/stubs/`, with the signatures of arduino-esp32 3.3,
+ESP-IDF 5.5 and SdFat 2.3. A header that starts using a framework call the stubs do not declare fails until
+you add the declaration, copied from the framework's own header. Three lists in the script name the headers
+it treats differently, each with its reason: `EXCLUDED`, `DEVICE_ONLY` and `ALONE_ONLY`.
+
+It cannot see link errors, and it does not compile the driver sources under `src/`.
+
+It runs as the `tools:build-matrix` suite. CI runs it again with clang and libc++.
+
 ## Serial transport
 
 ```sh
@@ -37,6 +95,7 @@ sh libs/hardware/InputManager/test/host/run_metalio.sh
 sh libs/hardware/InputManager/test/host/run_metalioplus_touch.sh
 sh libs/hardware/InputManager/test/host/run_buffered_touch.sh
 sh libs/hardware/InputManager/test/host/run_papermono.sh
+sh libs/hardware/InputManager/test/host/run_chsc6x_touch.sh
 sh libs/hardware/HapticManager/test/host/run.sh
 ```
 
@@ -94,8 +153,11 @@ usage still need a Picco.
 sh libs/hardware/Imu/test/host/run.sh
 ```
 
-Compiles `Imu` with the Metalio EInk4 profile against a model SC7A20H (and
-the QMI8658 and LSM6DS3 scaling), once more with `FREEINK_CAP_IMU=0`, and with
+Compiles `Imu` with the Metalio EInk4 profile and every driver
+(`FREEINK_IMU_ALL_DRIVERS`) against a model SC7A20H (and the QMI8658 and LSM6DS3
+scaling), once more with `FREEINK_CAP_IMU=0`, with the Metalio's own driver
+alone (a QMI8658, LSM6DS3 or BMI270 that answers must be refused and get no
+register write), and with
 the Paper Mono profile against a model BMI270: `begin()` must only identify
 the part, the first `wake()` or `read()` must stream the whole configuration
 file through the INIT window in order with a longer bus timeout, a warm part
@@ -108,6 +170,8 @@ the configuration file, so the sensor's data path still needs a device.
 sh libs/font/FreeInkFont/test/host/run.sh
 sh libs/font/FreeInkFont/test/host/run_ligature.sh
 sh libs/font/FreeInkFont/test/host/run_gpos.sh
+sh libs/font/FreeInkType/test/host/run.sh
+sh libs/font/FreeInkNoto/test/host/run.sh
 ```
 
 Covers `FtFont::RenderOptions` (every `HintingMode` plus monochrome) against a
@@ -115,14 +179,20 @@ real bundled font, plus a minimal build with none of the three
 `FREEINK_FONT_ENABLE_*` flags set to confirm existing consumers see no change
 in output and unsupported requests are reported rather than silently degraded.
 
+The FreeInkType suite needs fontTools, through `uv` or `PYTHON=/path/to/python`.
+It compiles DejaVu Sans from TrueType and CFF outlines and compares every glyph with
+stb_truetype at six sizes. It also checks tiles, buffer limits and refused glyphs, and
+draws from damaged data under ASan/UBSan.
+
 Covers `FtFont::ligature()`/`ligatureGlyphId()` (GSUB-based) against a real
 bundled font: exact-value assertions for the five standard Latin ligatures,
 the codepoint-vs-glyph-ID contract boundary, deinit()/re-init cache
 invalidation, and a null-pointer safety check on `Gsub::LigatureGlyphId`.
 
-The GPOS suite covers pair formats and extension lookups, GDEF-based LookupFlag
-filtering (glyph classes, mark attachment classes, and mark filtering sets), and
-truncated/corrupt tables under ASan/UBSan. It checks resident and streamed kerning,
+The GPOS suite covers pair formats and extension lookups, kern lookups adding up
+in LookupList order, GDEF-based LookupFlag filtering (glyph classes, mark
+attachment classes, and mark filtering sets), and truncated/corrupt tables under
+ASan/UBSan. It checks resident and streamed kerning,
 the combined GPOS/GDEF stream budget, and cache release/reinitialization.
 
 ## BLE HID host
@@ -148,8 +218,10 @@ model with a wake-settling interval. Covers the first nonzero brightness write,
 off/on level restoration, warm/cool channels, slider updates without repeated
 wake delays, and retry after a failed wake transaction. Sweeps brightness in both
 directions at all 101 warmth settings, checking fine PWM steps, minimum and maximum
-output, disabled channels at zero PWM, and restoration after off/on. Physical light
-output and the actual controller settling time still require a device check.
+output, disabled channels at zero PWM, and restoration after off/on. The Metalio
+E-INK 4 Plus suite checks the 10% duty cap, the vendor warm/cool mix, and that
+every brightness from 1% to 100% gives a higher duty than the one before. Physical
+light output and the actual controller settling time still require a device check.
 
 ## Display drivers
 

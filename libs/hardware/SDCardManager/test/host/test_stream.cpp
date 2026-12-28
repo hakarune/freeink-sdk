@@ -55,7 +55,7 @@ int main() {
     const auto scansAfterFailure = fakeSd::clusterScans;
     assert(card.sdUsedBytes() == 0);  // preserve the legacy API
     assert(!card.sdUsedBytes(used));
-    assert(fakeSd::clusterScans == scansAfterFailure);  // cache failure, too
+    assert(fakeSd::clusterScans == scansAfterFailure + 2);  // a failure is not cached: each call asks again
     fakeSd::freeClusters = 16;
     nowMs += 20001;
     assert(card.sdUsedBytes(used) && used == 48 * 512);
